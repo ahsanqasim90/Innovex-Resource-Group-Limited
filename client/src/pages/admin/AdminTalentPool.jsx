@@ -213,6 +213,9 @@ export default function AdminTalentPool() {
   const [rolesExpanded, setRolesExpanded] = useState(false);
 
   const selectedCount = selectedIds.length;
+  const hasFilteredMatches = pagination.total > 0 && Object.keys(appliedFilters).some((key) => key !== "radiusMiles");
+  const scheduleMatchLabel = hasFilteredMatches ? `Schedule all ${pagination.total.toLocaleString()} matches` : "Schedule all matches";
+  const canOpenQueue = canSend && hasFilteredMatches && !loading && !scheduling && !sending;
   // The add / import / outreach tools sit above the table, so they start collapsed to keep the
   // list in view. They open by themselves when a record is being edited or rows are selected.
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -285,6 +288,7 @@ export default function AdminTalentPool() {
   }, [canSend, hasRunningEmailQueue]);
 
   function openQueueComposer() {
+    if (!canOpenQueue) return;
     setQueueDraft({ filters: appliedFilters, total: pagination.total, requestId: crypto.randomUUID() });
     setToolsOpen(true);
   }
@@ -951,6 +955,7 @@ export default function AdminTalentPool() {
                 <button className="button" type="submit" disabled={scheduling || sending || !canSend || !selectedSenderEmail}><CalendarClock size={17} />{scheduling ? "Scheduling…" : "Schedule emails"}</button>
               </> : <>
                 <span>{selectedCount ? `Ready to email ${selectedCount} candidate${selectedCount === 1 ? "" : "s"}.` : "Select candidates from the table to enable sending."}</span>
+                {canSend && hasFilteredMatches && <button className="button secondary" type="button" onClick={openQueueComposer} disabled={!canOpenQueue}><CalendarClock size={17} />{scheduleMatchLabel}</button>}
                 <button className={`button${sending ? " is-loading" : ""}`} type="submit" disabled={sending || !canSend || !selectedCount || !selectedSenderEmail} title={canSend ? undefined : "Your account does not have permission to send bulk emails"}>{sending && <span className="button-spinner" aria-hidden="true" />}<Send size={17} /><span>{sending ? "Sending emails..." : "Send Personalised Emails"}</span></button>
               </>}
             </div>
@@ -1144,7 +1149,7 @@ export default function AdminTalentPool() {
           <span>{selectedCount ? "Update status or send a personalised campaign to selected candidates." : "Select visible records or individual candidates from the table to start an action."}</span>
         </div>
         <div className="crm-selection-actions">
-          {canSend && <button className="button small" type="button" onClick={openQueueComposer} disabled={loading || scheduling || sending || !pagination.total || !Object.keys(appliedFilters).some((key) => key !== "radiusMiles")}><CalendarClock size={16} /> Schedule all matches</button>}
+          {canSend && <button className="button small" type="button" onClick={openQueueComposer} disabled={!canOpenQueue}><CalendarClock size={16} />{scheduleMatchLabel}</button>}
           <button className="button secondary small" type="button" onClick={selectVisible} disabled={!candidates.length}>Select visible</button>
           <button className="button secondary small" type="button" onClick={clearSelection} disabled={!selectedCount}>Clear</button>
           <select value={bulkStatus} onChange={(e) => setBulkStatus(e.target.value)} disabled={!selectedCount}>
