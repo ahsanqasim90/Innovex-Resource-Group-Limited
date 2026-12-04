@@ -70,7 +70,8 @@ export function tenantPlugin(schema) {
     if (shouldBypass(options)) return;
     const organizationId = currentOrganizationId();
     if (!organizationId) throw new Error("Organisation context is required for this operation");
-    const match = tenantMatch(organizationId);
+    // Aggregation filters do not cast tenant IDs the way find queries do.
+    const match = tenantMatch(schema.path("organization").cast(organizationId));
     if (!options.withArchived) match.archivedAt = null;
     const pipeline = this.pipeline();
     const insertAt = pipeline[0]?.$geoNear ? 1 : 0;

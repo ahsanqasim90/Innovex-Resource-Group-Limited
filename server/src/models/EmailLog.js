@@ -26,8 +26,13 @@ const emailLogSchema = new mongoose.Schema(
       index: true
     },
     targetId: { type: mongoose.Schema.Types.ObjectId },
-    status: { type: String, enum: ["Scheduled", "Sent", "Failed"], default: "Sent", index: true },
+    status: { type: String, enum: ["Scheduled", "Sent", "Failed", "Bounced"], default: "Sent", index: true },
     error: { type: String, trim: true },
+    smtpMessageId: String,
+    smtpResponse: String,
+    acceptedRecipients: [String],
+    rejectedRecipients: [String],
+    bounceType: { type: String, enum: ["", "Hard", "Soft"] },
     sentBy: emailActorSchema
   },
   { timestamps: true }

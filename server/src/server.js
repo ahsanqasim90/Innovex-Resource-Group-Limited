@@ -4,6 +4,7 @@ import { startInterviewReminderScheduler } from "./services/interviewReminderSch
 import { startMeetingReminderScheduler } from "./services/meetingReminderScheduler.js";
 import { startComplianceExpiryScheduler } from "./services/complianceExpiryScheduler.js";
 import { startWebhookScheduler } from "./services/webhookService.js";
+import { startCandidateEmailQueues } from "./services/candidateEmailQueueService.js";
 
 const port = process.env.PORT || 5000;
 
@@ -15,6 +16,7 @@ connectDB()
       startMeetingReminderScheduler();
       startComplianceExpiryScheduler();
       startWebhookScheduler();
+      startCandidateEmailQueues();
     });
   })
   .catch((error) => {

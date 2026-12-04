@@ -1,0 +1,51 @@
+.talent-outreach-studio,
+.talent-email-queues {
+  scroll-margin-top: 96px;
+}
+
+.talent-email-queues {
+  display: grid;
+  gap: 12px;
+}
+
+.talent-email-queues h2 {
+  font-size: 1.15rem;
+  margin: 0;
+}
+
+.talent-email-queue {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  background: #f6faf9;
+  border: 1px solid #d6e6e4;
+  border-radius: 12px;
+}
+
+.talent-email-queue-title,
+.talent-email-queue-counts,
+.talent-email-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.talent-email-queue-title {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.talent-email-queue-title span,
+.talent-email-queue-counts,
+.talent-email-queue p {
+  color: #4e6971;
+  font-size: 0.85rem;
+  margin: 0;
+}
+
+.talent-email-queue progress {
+  accent-color: #087569;
+  width: 100%;
+  height: 8px;
+}

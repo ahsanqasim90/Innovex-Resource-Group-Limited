@@ -1,4 +1,8 @@
 import express from "express";
+import validator from "validator";
+import CandidateEmailQueue from "../models/CandidateEmailQueue.js";
+import { applyCandidateEmailTemplate as applyTemplate } from "../services/candidateEmailTemplate.js";
+import { publishCandidateEmailQueue, queueSummary } from "../services/candidateEmailQueueService.js";
 import Candidate from "../models/Candidate.js";
 import CandidateActivity from "../models/CandidateActivity.js";
 import CvUpload from "../models/CvUpload.js";
@@ -398,17 +402,7 @@ function haversineMiles(aLat, aLng, bLat, bLng) {
   return earthMiles * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function applyTemplate(template, candidate, job = {}) {
-  const values = {
-    name: candidate.name || "there",
-    jobTitle: job.title || job.jobTitle || "",
-    location: job.location || "",
-    salary: job.salary || "",
-    company: job.company || "Innovex Resource Group Limited",
-    role: candidate.desiredRole || ""
-  };
-  return String(template || "").replace(/\{\{\s*(name|jobTitle|location|salary|company|role)\s*\}\}/gi, (_, key) => values[key] || "");
-}
+
 
 function selectedRoles(value) {
   if (!value) return [];
@@ -566,83 +560,92 @@ function radiusBounds(latitude, longitude, miles) {
   };
 }
 
+async function resolveCandidateSearch(query) {
+  const filter = {};
+  const radiusMiles = Math.min(Math.max(Number(query.radiusMiles || 0), 0), 100);
+  let radiusOrigin = null;
+  let radiusMeta = null;
+  let radiusOutcodes = [];
+  let radiusOutcodeDistances = new Map();
+  let radiusAreaFallback = [];
+
+  const searchConditions = candidateSearchConditions(query.search);
+  if (searchConditions.length) filter.$and = [...(filter.$and || []), ...searchConditions];
+  const roles = selectedRoles(query.roles);
+  if (roles.length) {
+    filter.desiredRole = { $in: roles.map(exactRolePattern).filter(Boolean) };
+  } else if (query.role) {
+    filter.desiredRole = new RegExp(escapeRegex(query.role), "i");
+  }
+  if (query.postcode && radiusMiles > 0) {
+    radiusOrigin = await geocodePostcode(query.postcode);
+    if (radiusOrigin) {
+      radiusOutcodes = await nearbyOutcodes(query.postcode, radiusMiles);
+      radiusOutcodeDistances = new Map(radiusOutcodes.map((item) => [item.outcode, item.distance]));
+      radiusAreaFallback = areaFallbackOutcodes(query.postcode, radiusMiles);
+      const geoBounds = radiusBounds(radiusOrigin.latitude, radiusOrigin.longitude, radiusMiles);
+      filter.$or = [
+        ...(filter.$or || []),
+        { latitude: geoBounds.latitude, longitude: geoBounds.longitude },
+        ...outcodeConditions(radiusOutcodes),
+        ...areaConditions(radiusAreaFallback)
+      ];
+      radiusMeta = {
+        enabled: true,
+        postcode: radiusOrigin.postcode,
+        radiusMiles,
+        outcodeMatches: radiusOutcodes.length,
+        areaFallback: radiusAreaFallback.join(", ")
+      };
+    }
+  }
+  if (query.postcode && !radiusOrigin) {
+    const locationConditions = postcodeConditions(query.postcode);
+    if (locationConditions.length) filter.$or = locationConditions;
+    if (radiusMiles > 0) {
+      radiusMeta = {
+        enabled: false,
+        radiusMiles,
+        warning: "Enter a full postcode for true mileage radius. Prefix matching has been applied instead."
+      };
+    }
+  }
+  if (query.status) filter.status = query.status;
+  if (query.visaStatus) filter.visaStatus = new RegExp(escapeRegex(query.visaStatus), "i");
+  if (query.availability) filter.availability = new RegExp(escapeRegex(query.availability), "i");
+
+  function scoreRadiusMatches(candidates) {
+    return candidates.map((candidate) => {
+        const exactDistance = haversineMiles(radiusOrigin.latitude, radiusOrigin.longitude, candidate.latitude, candidate.longitude);
+        const candidateOutcode = outwardCode(candidate.postcode || candidate.postcodePrefix);
+        const candidateArea = areaFallbackOutcode(candidateOutcode);
+        const fallbackDistance = radiusOutcodeDistances.get(candidateOutcode);
+        const areaFallbackDistance = radiusAreaFallback.includes(candidateArea) ? radiusMiles : undefined;
+        const distance = exactDistance ?? fallbackDistance;
+        const finalDistance = distance ?? areaFallbackDistance;
+        return {
+          ...candidate,
+          distanceMiles: finalDistance === undefined || finalDistance === null ? null : Number(finalDistance.toFixed(1)),
+          distanceSource: exactDistance !== null ? "exact" : fallbackDistance !== undefined ? "postcode area" : areaFallbackDistance !== undefined ? "area fallback" : null
+        };
+      })
+      .filter((candidate) => candidate.distanceMiles !== null && candidate.distanceMiles <= radiusMiles)
+      .sort((a, b) => a.distanceMiles - b.distanceMiles || new Date(b.updatedAt) - new Date(a.updatedAt));
+  }
+
+  return { filter, radiusMeta, radiusOutcodes, scoreRadiusMatches };
+}
+
 router.get("/", async (req, res, next) => {
   try {
     const page = Math.max(Number(req.query.page || 1), 1);
     const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 100);
     const skip = (page - 1) * limit;
-    const filter = {};
-    const radiusMiles = Math.min(Math.max(Number(req.query.radiusMiles || 0), 0), 100);
-    let radiusOrigin = null;
-    let radiusMeta = null;
-    let radiusOutcodes = [];
-    let radiusOutcodeDistances = new Map();
-    let radiusAreaFallback = [];
+    const { filter, radiusMeta, radiusOutcodes, scoreRadiusMatches } = await resolveCandidateSearch(req.query);
 
-    const searchConditions = candidateSearchConditions(req.query.search);
-    if (searchConditions.length) filter.$and = [...(filter.$and || []), ...searchConditions];
-    const roles = selectedRoles(req.query.roles);
-    if (roles.length) {
-      filter.desiredRole = { $in: roles.map(exactRolePattern).filter(Boolean) };
-    } else if (req.query.role) {
-      filter.desiredRole = new RegExp(escapeRegex(req.query.role), "i");
-    }
-    if (req.query.postcode && radiusMiles > 0) {
-      radiusOrigin = await geocodePostcode(req.query.postcode);
-      if (radiusOrigin) {
-        radiusOutcodes = await nearbyOutcodes(req.query.postcode, radiusMiles);
-        radiusOutcodeDistances = new Map(radiusOutcodes.map((item) => [item.outcode, item.distance]));
-        radiusAreaFallback = areaFallbackOutcodes(req.query.postcode, radiusMiles);
-        const geoBounds = radiusBounds(radiusOrigin.latitude, radiusOrigin.longitude, radiusMiles);
-        filter.$or = [
-          ...(filter.$or || []),
-          { latitude: geoBounds.latitude, longitude: geoBounds.longitude },
-          ...outcodeConditions(radiusOutcodes),
-          ...areaConditions(radiusAreaFallback)
-        ];
-        radiusMeta = {
-          enabled: true,
-          postcode: radiusOrigin.postcode,
-          radiusMiles,
-          outcodeMatches: radiusOutcodes.length,
-          areaFallback: radiusAreaFallback.join(", ")
-        };
-      }
-    }
-    if (req.query.postcode && !radiusOrigin) {
-      const locationConditions = postcodeConditions(req.query.postcode);
-      if (locationConditions.length) filter.$or = locationConditions;
-      if (radiusMiles > 0) {
-        radiusMeta = {
-          enabled: false,
-          radiusMiles,
-          warning: "Enter a full postcode for true mileage radius. Prefix matching has been applied instead."
-        };
-      }
-    }
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.visaStatus) filter.visaStatus = new RegExp(escapeRegex(req.query.visaStatus), "i");
-    if (req.query.availability) filter.availability = new RegExp(escapeRegex(req.query.availability), "i");
-
-    if (radiusOrigin) {
-      const candidates = await Candidate.find(filter).select("-outreachHistory.message -cv.data").sort({ updatedAt: -1 }).limit(5000).lean();
-      const scored = candidates
-        .map((candidate) => {
-          const exactDistance = haversineMiles(radiusOrigin.latitude, radiusOrigin.longitude, candidate.latitude, candidate.longitude);
-          const candidateOutcode = outwardCode(candidate.postcode || candidate.postcodePrefix);
-          const candidateArea = areaFallbackOutcode(candidateOutcode);
-          const fallbackDistance = radiusOutcodeDistances.get(candidateOutcode);
-          const areaFallbackDistance = radiusAreaFallback.includes(candidateArea) ? radiusMiles : undefined;
-          const distance = exactDistance ?? fallbackDistance;
-          const finalDistance = distance ?? areaFallbackDistance;
-          return {
-            ...candidate,
-            distanceMiles: finalDistance === undefined || finalDistance === null ? null : Number(finalDistance.toFixed(1)),
-            distanceSource: exactDistance !== null ? "exact" : fallbackDistance !== undefined ? "postcode area" : areaFallbackDistance !== undefined ? "area fallback" : null
-          };
-        })
-        .filter((candidate) => candidate.distanceMiles !== null && candidate.distanceMiles <= radiusMiles)
-        .sort((a, b) => a.distanceMiles - b.distanceMiles || new Date(b.updatedAt) - new Date(a.updatedAt));
+    if (radiusMeta?.enabled) {
+      const candidates = await Candidate.find(filter).select("-outreachHistory.message -cv.data").sort({ updatedAt: -1, _id: 1 }).limit(5000).lean();
+      const scored = scoreRadiusMatches(candidates);
       const items = scored.slice(skip, skip + limit);
       return res.json({
         items,
@@ -655,7 +658,7 @@ router.get("/", async (req, res, next) => {
     }
 
     const [items, total] = await Promise.all([
-      Candidate.find(filter).select("-outreachHistory.message -cv.data").sort({ updatedAt: -1 }).skip(skip).limit(limit).lean(),
+      Candidate.find(filter).select("-outreachHistory.message -cv.data").sort({ updatedAt: -1, _id: 1 }).skip(skip).limit(limit).lean(),
       Candidate.countDocuments(filter)
     ]);
 
@@ -970,6 +973,105 @@ router.post("/import", uploadCandidateCsv.single("file"), async (req, res, next)
       importReport: { ...importReport, duplicatesMerged },
       message: "Candidate import completed"
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/email-queues", requirePermission("talentPool.send"), async (req, res, next) => {
+  try {
+    const jobs = await CandidateEmailQueue.find({ createdBy: req.user._id })
+      .select("-recipients -message -messageHtml").sort({ createdAt: -1 }).limit(10).lean();
+    res.json({ items: jobs.map(queueSummary) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post("/email-queues", requirePermission("talentPool.send"), async (req, res, next) => {
+  try {
+    const { filters = {}, requestId, batchSize, expectedMatches, jobId } = req.body || {};
+    if (typeof requestId !== "string" || !/^[a-f0-9-]{36}$/i.test(requestId) || ![10, 20].includes(batchSize)) {
+      return res.status(400).json({ message: "Choose a batch size of 10 or 20 candidates." });
+    }
+    const fromEmail = String(req.body.fromEmail || "").trim().toLowerCase();
+    if (!canUseSender(req.user, fromEmail)) return res.status(403).json({ message: "Choose an authorised sender mailbox." });
+    const subject = typeof req.body.subject === "string" ? req.body.subject.trim() : "";
+    const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+    const messageHtml = typeof req.body.messageHtml === "string" ? req.body.messageHtml : "";
+    if (!subject || !message || /[\r\n]/.test(subject) || subject.length > 300 || message.length > 30000 || messageHtml.length > 100000) {
+      return res.status(400).json({ message: "Enter a subject and email message within the editor limits." });
+    }
+    let queue = await CandidateEmailQueue.findOne({ createdBy: req.user._id, requestId }).lean();
+    if (!queue) {
+      const keys = ["search", "role", "roles", "postcode", "radiusMiles", "status", "visaStatus", "availability"];
+      const query = Object.fromEntries(keys.map((key) => [key, typeof filters?.[key] === "string" ? filters[key].trim() : ""]));
+      if (query.postcode && !postcodePrefixes(query.postcode).length) return res.status(400).json({ message: "Enter a valid postcode or postcode prefix." });
+      const { filter, radiusMeta, scoreRadiusMatches } = await resolveCandidateSearch(query);
+      if (!Object.keys(filter).length) return res.status(400).json({ message: "Apply a filter before scheduling all matching candidates." });
+      const audienceLimit = 5000;
+      const candidates = await Candidate.find(filter).select("_id email status postcode postcodePrefix latitude longitude updatedAt")
+        .sort({ updatedAt: -1, _id: 1 }).limit(radiusMeta?.enabled ? audienceLimit : audienceLimit + 1).lean();
+      const audience = radiusMeta?.enabled ? scoreRadiusMatches(candidates) : candidates;
+      if (audience.length > audienceLimit) return res.status(400).json({ message: "Narrow the segment to 5,000 candidates or fewer." });
+      if (audience.length !== expectedMatches) return res.status(409).json({ message: "The filter result changed. Refresh the matches before scheduling." });
+      const seen = new Set();
+      const recipients = [];
+      for (const candidate of audience) {
+        const email = String(candidate.email || "").trim().toLowerCase();
+        if (candidate.status === "Do Not Contact" || seen.has(email) || !validator.isEmail(email)) continue;
+        seen.add(email);
+        recipients.push({ candidate: candidate._id, email });
+      }
+      if (!recipients.length) return res.status(400).json({ message: "These filters have no eligible email recipients." });
+      const job = jobId ? await Job.findById(jobId).select("title location salary").lean() : null;
+      try {
+        queue = await CandidateEmailQueue.create({
+          createdBy: req.user._id, requestId, fromEmail, subject, message, messageHtml, batchSize,
+          template: {
+            job: job?._id,
+            title: String(job?.title || req.body.jobTitle || "").slice(0, 300),
+            location: String(job?.location || req.body.location || "").slice(0, 300),
+            salary: job?.salary
+          },
+          matched: audience.length, total: recipients.length, recipients
+        });
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+        queue = await CandidateEmailQueue.findOne({ createdBy: req.user._id, requestId }).lean();
+        if (!queue) return res.status(409).json({ message: "This mailbox already has an active Talent Pool email queue." });
+      }
+    }
+    await publishCandidateEmailQueue(queue);
+    res.status(202).json(queueSummary(queue));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch("/email-queues/:id/cancel", requirePermission("talentPool.send"), async (req, res, next) => {
+  try {
+    const queue = await CandidateEmailQueue.findOneAndUpdate({
+      _id: req.params.id, createdBy: req.user._id, status: { $in: ["Queued", "Paused"] }
+    }, { $set: { status: "Cancelled", active: false } }, { new: true }).lean();
+    if (!queue) return res.status(404).json({ message: "This queue has already finished or is unavailable." });
+    res.json(queueSummary(queue));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch("/email-queues/:id/resume", requirePermission("talentPool.send"), async (req, res, next) => {
+  try {
+    const fromEmails = allowedSenderAccountsForUser(req.user).map(({ address }) => address);
+    const queue = await CandidateEmailQueue.findOneAndUpdate({
+      _id: req.params.id, status: "Paused", createdBy: req.user._id, fromEmail: { $in: fromEmails }
+    }, {
+      $set: { status: "Queued", nextAt: new Date(), consecutiveFailures: 0, lastIssue: "" }
+    }, { new: true }).lean();
+    if (!queue) return res.status(404).json({ message: "This paused queue is unavailable or its mailbox is no longer assigned to you." });
+    await publishCandidateEmailQueue(queue, `-resume-${queue.nextAt.getTime()}`);
+    res.json(queueSummary(queue));
   } catch (error) {
     next(error);
   }

@@ -22,6 +22,8 @@ import {
   UsersRound
 } from "lucide-react";
 import { api } from "../../api/client.js";
+import { CalendarClock } from "lucide-react";
+import "../../styles/talent-email-queues.css";
 import { outreachHadProblems, sendOutreachInBatches, summariseOutreach } from "../../utils/bulkOutreach.js";
 import { useAuth } from "../../context/AuthContext.jsx";
 import { hasPermission } from "../../auth/permissions.js";
@@ -176,6 +178,12 @@ export default function AdminTalentPool() {
   const [candidateCv, setCandidateCv] = useState(null);
   const [editing, setEditing] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
+  const [appliedFilters, setAppliedFilters] = useState({});
+  const [queueDraft, setQueueDraft] = useState(null);
+  const [batchSize, setBatchSize] = useState(10);
+  const [scheduling, setScheduling] = useState(false);
+  const [emailQueues, setEmailQueues] = useState([]);
+  const outreachComposerRef = useRef(null);
   const [pagination, setPagination] = useState({ page: 1, pages: 1, total: 0, limit: 25, radiusMeta: null });
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -210,6 +218,9 @@ export default function AdminTalentPool() {
   const [toolsOpen, setToolsOpen] = useState(false);
   useEffect(() => { if (editing) setToolsOpen(true); }, [editing]);
   useEffect(() => { if (selectedCount > 0) setToolsOpen(true); }, [selectedCount > 0]);
+  useEffect(() => {
+    if (queueDraft && toolsOpen) outreachComposerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [queueDraft, toolsOpen]);
   const selectedJob = useMemo(() => jobs.find((job) => job._id === selectedJobId), [jobs, selectedJobId]);
   const selectedSender = useMemo(() => senderAccounts.find((sender) => sender.address === selectedSenderEmail), [senderAccounts, selectedSenderEmail]);
 
@@ -233,8 +244,12 @@ export default function AdminTalentPool() {
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const data = await api(`/candidates?${queryString(page, nextFilters, roles)}`);
+      const query = new URLSearchParams(queryString(page, nextFilters, roles));
+      const data = await api(`/candidates?${query}`);
       if (seq !== loadSeq.current) return;
+      query.delete("page");
+      query.delete("limit");
+      setAppliedFilters(Object.fromEntries(query));
       setCandidates(data.items || []);
       setPagination({ page: data.page, pages: data.pages || 1, total: data.total || 0, limit: data.limit || 25, radiusMeta: data.radiusMeta || null });
       setSelectedIds([]);
@@ -247,6 +262,71 @@ export default function AdminTalentPool() {
 
   async function loadStats() {
     api("/candidates/stats/summary").then(setStats).catch(() => {});
+  }
+
+  async function refreshEmailQueues() {
+    const { items } = await api("/candidates/email-queues");
+    setEmailQueues(items || []);
+  }
+
+  useEffect(() => {
+    if (!canSend) return undefined;
+    refreshEmailQueues().catch(() => {});
+    return undefined;
+  }, [canSend]);
+
+  const hasRunningEmailQueue = emailQueues.some((queue) => queue.status === "Queued");
+  useEffect(() => {
+    if (!canSend || !hasRunningEmailQueue) return undefined;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshEmailQueues().catch(() => {});
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [canSend, hasRunningEmailQueue]);
+
+  function openQueueComposer() {
+    setQueueDraft({ filters: appliedFilters, total: pagination.total, requestId: crypto.randomUUID() });
+    setToolsOpen(true);
+  }
+
+  async function scheduleFilteredOutreach(event) {
+    event.preventDefault();
+    if (!queueDraft || scheduling || !outreach.message.trim()) {
+      if (!scheduling) setStatus({ type: "error", message: "Add an email message before scheduling." });
+      return;
+    }
+    setScheduling(true);
+    try {
+      const queue = await api("/candidates/email-queues", {
+        method: "POST",
+        body: {
+          filters: queueDraft.filters, expectedMatches: queueDraft.total,
+          requestId: queueDraft.requestId, batchSize, fromEmail: selectedSenderEmail,
+          jobId: selectedJobId || undefined, jobTitle: selectedJob?.title || matchRole,
+          location: selectedJob?.location || matchPostcode,
+          subject: outreach.subject, message: outreach.message
+        }
+      });
+      setEmailQueues((items) => [queue, ...items.filter((item) => item.id !== queue.id)]);
+      setQueueDraft(null);
+      setStatus({ message: `${queue.total} eligible recipients queued. You can follow progress under Scheduled emails.` });
+      window.requestAnimationFrame(() => document.getElementById("talent-email-queues")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    } catch (error) {
+      setStatus({ type: "error", message: error.message, sticky: true });
+      refreshEmailQueues().catch(() => {});
+    } finally {
+      setScheduling(false);
+    }
+  }
+
+  async function updateEmailQueue(queue, action) {
+    if (action === "cancel" && !window.confirm("Cancel this queue and stop sending the remaining emails?")) return;
+    try {
+      const updated = await api(`/candidates/email-queues/${queue.id}/${action}`, { method: "PATCH" });
+      setEmailQueues((items) => items.map((item) => item.id === updated.id ? updated : item));
+    } catch (error) {
+      setStatus({ type: "error", message: error.message });
+    }
   }
 
   useEffect(() => {
@@ -810,13 +890,13 @@ export default function AdminTalentPool() {
             )}
           </form>
 
-          <form className="card talent-outreach-card outreach-compose-card" onSubmit={sendOutreach}>
+          <form ref={outreachComposerRef} className="card talent-outreach-card outreach-compose-card talent-outreach-studio" onSubmit={queueDraft ? scheduleFilteredOutreach : sendOutreach}>
             <div className="outreach-compose-header">
               <div className="talent-panel-heading">
                 <span><Mail size={22} /></span>
                 <div><span className="eyebrow">Candidate campaign</span><h2>Personalised outreach</h2><p>Targeted recruitment emails at scale.</p></div>
               </div>
-              <strong className="outreach-selection-count">{selectedCount} selected</strong>
+              <strong className="outreach-selection-count">{queueDraft ? `${queueDraft.total.toLocaleString()} matches across all pages` : `${selectedCount} selected`}</strong>
             </div>
             <div className="outreach-token-strip">Personalise with <strong>{"{{name}}"}</strong>, <strong>{"{{jobTitle}}"}</strong> and <strong>{"{{location}}"}</strong>.</div>
             <div className="outreach-mailbox-panel">
@@ -831,6 +911,15 @@ export default function AdminTalentPool() {
               {!senderAccounts.length && <p className="muted">No configured sender mailbox is assigned to this account.</p>}
             </div>
             <div className="outreach-compose-fields">
+            {queueDraft && <label className="outreach-setting-field">
+              <span>Batch size</span>
+              <select value={batchSize} onChange={(event) => setBatchSize(Number(event.target.value))}>
+                <option value="10">10 emails per batch</option>
+                <option value="20">20 emails per batch</option>
+              </select>
+              <small>About 3 seconds between emails and 15 seconds between batches. Mailbox limits can delay delivery.</small>
+            </label>}
+            {queueDraft?.filters.postcode && <p className="muted">Postcodes: {queueDraft.filters.postcode}</p>}
               <label><span>Campaign template</span><select className="crm-preset-select" value={campaignPreset} onChange={(e) => applyCampaignPreset(e.target.value)}>{candidateTemplatePresets.map((preset) => <option key={preset.label}>{preset.label}</option>)}</select></label>
               <label><span>Email subject</span><input placeholder="A clear, professional subject" value={outreach.subject} onChange={(e) => setOutreach({ ...outreach, subject: e.target.value })} required /></label>
               <label><span>Email message</span><textarea rows="8" value={outreach.message} onChange={(e) => setOutreach({ ...outreach, message: e.target.value })} required /><small>{outreach.message.length.toLocaleString()} characters</small></label>
@@ -856,8 +945,14 @@ export default function AdminTalentPool() {
               </div>
             )}
             <div className="outreach-compose-footer">
-              <span>{selectedCount ? `Ready to email ${selectedCount} candidate${selectedCount === 1 ? "" : "s"}.` : "Select candidates from the table to enable sending."}</span>
-              <button className={`button${sending ? " is-loading" : ""}`} type="submit" disabled={sending || !canSend || !selectedCount || !selectedSenderEmail} title={canSend ? undefined : "Your account does not have permission to send bulk emails"}>{sending && <span className="button-spinner" aria-hidden="true" />}<Send size={17} /><span>{sending ? "Sending emails..." : "Send Personalised Emails"}</span></button>
+              {queueDraft ? <>
+                <span>Queues every eligible match across all pages. You can close this tab once scheduled.</span>
+                <button className="button secondary" type="button" disabled={scheduling} onClick={() => setQueueDraft(null)}>Cancel</button>
+                <button className="button" type="submit" disabled={scheduling || sending || !canSend || !selectedSenderEmail}><CalendarClock size={17} />{scheduling ? "Scheduling…" : "Schedule emails"}</button>
+              </> : <>
+                <span>{selectedCount ? `Ready to email ${selectedCount} candidate${selectedCount === 1 ? "" : "s"}.` : "Select candidates from the table to enable sending."}</span>
+                <button className={`button${sending ? " is-loading" : ""}`} type="submit" disabled={sending || !canSend || !selectedCount || !selectedSenderEmail} title={canSend ? undefined : "Your account does not have permission to send bulk emails"}>{sending && <span className="button-spinner" aria-hidden="true" />}<Send size={17} /><span>{sending ? "Sending emails..." : "Send Personalised Emails"}</span></button>
+              </>}
             </div>
           </form>
         </aside>
@@ -1049,6 +1144,7 @@ export default function AdminTalentPool() {
           <span>{selectedCount ? "Update status or send a personalised campaign to selected candidates." : "Select visible records or individual candidates from the table to start an action."}</span>
         </div>
         <div className="crm-selection-actions">
+          {canSend && <button className="button small" type="button" onClick={openQueueComposer} disabled={loading || scheduling || sending || !pagination.total || !Object.keys(appliedFilters).some((key) => key !== "radiusMiles")}><CalendarClock size={16} /> Schedule all matches</button>}
           <button className="button secondary small" type="button" onClick={selectVisible} disabled={!candidates.length}>Select visible</button>
           <button className="button secondary small" type="button" onClick={clearSelection} disabled={!selectedCount}>Clear</button>
           <select value={bulkStatus} onChange={(e) => setBulkStatus(e.target.value)} disabled={!selectedCount}>
@@ -1057,6 +1153,27 @@ export default function AdminTalentPool() {
           <button className="button small" type="button" onClick={updateSelectedStatus} disabled={!selectedCount}>Update status</button>
         </div>
       </section>
+
+      {canSend && emailQueues.length > 0 && <section id="talent-email-queues" className="card talent-email-queues" aria-label="Scheduled emails">
+        <h2>Scheduled emails</h2>
+        {emailQueues.map((queue) => <article key={queue.id} className="talent-email-queue">
+          <div className="talent-email-queue-title">
+            <strong>{queue.subject}</strong>
+            <span>{queue.status} · batches of {queue.batchSize} · {queue.fromEmail}</span>
+          </div>
+          <progress max={queue.matched} value={queue.matched - queue.pending - queue.cancelled} aria-label={`Progress for ${queue.subject}`} />
+          <div className="talent-email-queue-counts">
+            <span>{queue.sent} sent</span><span>{queue.pending} pending</span><span>{queue.skipped} skipped</span><span>{queue.failed} failed</span>
+            {queue.review > 0 && <span>{queue.review} need review</span>}
+            {queue.cancelled > 0 && <span>{queue.cancelled} cancelled</span>}
+          </div>
+          {queue.lastIssue && <p>{queue.lastIssue}</p>}
+          <div className="talent-email-queue-actions">
+            {queue.status === "Paused" && <button className="button secondary small" type="button" onClick={() => updateEmailQueue(queue, "resume")}>Resume</button>}
+            {["Queued", "Paused"].includes(queue.status) && <button className="button secondary small" type="button" onClick={() => updateEmailQueue(queue, "cancel")}>Cancel remaining</button>}
+          </div>
+        </article>)}
+      </section>}
 
       <div className="table-wrap talent-table">
         <table>

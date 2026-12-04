@@ -53,6 +53,7 @@ app.use("/api/blogs", lazyRoute(() => import("./routes/blogRoutes.js")));
 app.use("/api/business-leads", lazyRoute(() => import("./routes/businessLeadRoutes.js")));
 app.use("/api/calls", lazyRoute(() => import("./routes/callRoutes.js")));
 app.use("/api/candidates", lazyRoute(() => import("./routes/candidateRoutes.js")));
+app.use("/api/candidate-email", lazyRoute(() => import("./routes/candidateEmailCronRoutes.js")));
 app.use("/api/candidate-cvs", lazyRoute(() => import("./routes/candidateCvRoutes.js")));
 app.use("/api/candidate-communications", lazyRoute(() => import("./routes/candidateCommunicationRoutes.js")));
 app.use("/api/client-accounts", lazyRoute(() => import("./routes/clientAccountRoutes.js")));
